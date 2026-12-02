@@ -3,7 +3,9 @@
 // (PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE); the pg library reads these itself.
 //
 // Write rules:
-// - entities are registered at startup (upsert on ha_entity_id);
+// - entities are registered at startup on ha_entity_id (existing rows are
+//   updated in place, only new rows are inserted, so the entity_id_seq
+//   sequence is not consumed for already-registered entities);
 // - measurement and energy_delta are written idempotently
 //   (ON CONFLICT DO NOTHING: an already written bucket remains unchanged);
 // - price is upserted: a newer price for the same hour wins;
@@ -32,8 +34,41 @@ export class DbWriter {
   }
 
   async init() {
-    for (const e of this.entities) {
-      if (e.kind === "price" || e.kind === "gas_price") continue; // prices are not stored in the entity table
+    const entities = this.entities.filter(
+      (e) => e.kind !== "price" && e.kind !== "gas_price" // prices are not stored in the entity table
+    );
+    if (entities.length === 0) return;
+    // Pre-select the entities that already exist. INSERT ... ON CONFLICT
+    // evaluates nextval('entity_id_seq') for every row it attempts, even when
+    // the conflict path is taken, so upserting an already-registered entity
+    // would still burn one SMALLSERIAL value (max 32767) per entity per run
+    // and eventually fail with "reached maximum value of sequence". Only
+    // genuinely new entities may reach the INSERT below.
+    const existing = await this.pool.query(
+      `SELECT id, ha_entity_id FROM entity WHERE ha_entity_id = ANY($1)`,
+      [entities.map((e) => e.haEntityId)]
+    );
+    const idByHaId = new Map(existing.rows.map((r) => [r.ha_entity_id, r.id]));
+    const missing = [];
+    for (const e of entities) {
+      const fields = [e.name ?? e.haEntityId, e.domain ?? "other", e.unit ?? null, e.kind === "counter"];
+      if (idByHaId.has(e.haEntityId)) {
+        // Already registered: refresh the mutable fields in place; this
+        // UPDATE consumes no sequence value.
+        await this.pool.query(
+          `UPDATE entity
+           SET name = $2,
+               domain = $3,
+               unit = $4,
+               is_counter = $5
+           WHERE ha_entity_id = $1`,
+          [e.haEntityId, ...fields]
+        );
+      } else {
+        missing.push([e, fields]);
+      }
+    }
+    for (const [e, fields] of missing) {
       const res = await this.pool.query(
         `INSERT INTO entity (ha_entity_id, name, domain, unit, is_counter)
          VALUES ($1, $2, $3, $4, $5)
@@ -43,10 +78,11 @@ export class DbWriter {
                unit = EXCLUDED.unit,
                is_counter = EXCLUDED.is_counter
          RETURNING id`,
-        [e.haEntityId, e.name ?? e.haEntityId, e.domain ?? "other", e.unit ?? null, e.kind === "counter"]
+        [e.haEntityId, ...fields]
       );
-      this.ids.set(e.haEntityId, res.rows[0].id);
+      idByHaId.set(e.haEntityId, res.rows[0].id);
     }
+    for (const e of entities) this.ids.set(e.haEntityId, idByHaId.get(e.haEntityId));
   }
 
   writeMeasurement(meta, tsMs, value) {
